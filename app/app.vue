@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import countryCodeList from 'flagpack-core/countryCodeList.json'
 import BeatmapCover from '../components/BeatmapCover.vue'
 import HitErrorBar from '../components/HitErrorBar.vue'
-import ChokeGraph from '../components/ChokeGraph.vue'
-import ReplayChart from '../components/ReplayChart.vue'
+import LocalReplayAnalysis from '../components/LocalReplayAnalysis.vue'
 
-type HitErrorEvent = { offset: number; time: number; combo: number }
+import ReplayHistory from '../components/ReplayHistory.vue'
+import ReplayProgress from '../components/ReplayProgress.vue'
+import LegacyScoreHistory from '../components/LegacyScoreHistory.vue'
+import { replayDigest, type ReplayCardTiming, type ReplaySummary } from '../utils/replay-display'
 type UserPayload = {
+  id?: number
   username: string
   avatar: string
-  rank: number
-  pp: number
-  playcount: number
+  rank: number | null
+  pp: number | null
+  playcount: number | null
   country: string
-  online: boolean
+  online?: boolean | null
   accuracy?: number | null
   countryRank?: number | null
   rankHistory?: number[]
@@ -28,7 +31,6 @@ type UserPayload = {
     c?: number
     d?: number
   }
-  source?: 'live' | 'mock' | 'cached' | 'error'
 }
 
 type ScorePayload = {
@@ -39,9 +41,14 @@ type ScorePayload = {
   pp?: number | null
   accuracy?: number | null
   created_at?: string
-  beatmap_md5?: string | null
+  replay_id?: string | null
+  replay_digest?: string | null
+  mods?: number | { acronym: string }[]
+  mods_list?: string[]
+  beatmapset_id?: number | string | null
+  beatmapsetId?: number | string | null
   beatmap?: {
-    checksum?: string | null
+    beatmapset_id?: number | string | null
     id?: number | string | null
     version?: string | null
     title?: string | null
@@ -52,14 +59,6 @@ type ScorePayload = {
     artist?: string | null
     creator?: string | null
     covers?: Record<string, string> | null
-  }
-  deep_stats?: {
-    ur?: number | null
-    hit_errors?: number[]
-    stamina?: number[]
-    hit_error_events?: HitErrorEvent[]
-    choke_timestamp?: number | null
-    stress_factor?: number | null
   }
 }
 
@@ -78,50 +77,67 @@ type ActivityPayload = {
 }
 
 const runtimeConfig = useRuntimeConfig()
-const appVersion = computed(() => String((runtimeConfig.public as any)?.gitHash || 'unknown'))
+const appVersion = computed(() => runtimeConfig.public.gitHash || 'unknown')
+const localDashboard = runtimeConfig.public.localDashboard
+const isDev = import.meta.dev
+const isProdBuild = !isDev
+const replayRevision = ref(0)
+const historyMap = ref<string | null>(null)
+const progressRevision = ref(0)
+type DeferredStatus = { enabled: boolean; phase: string; queued: number; analyzed: number; unavailable: number }
+type ReplayRevision = { revision: number; replays_revision: number; metrics_revision: number; deferred_status?: DeferredStatus }
+const deferred = ref<DeferredStatus | null>(null)
+const deferredSummary = computed(() => {
+  switch (deferred.value?.phase) {
+    case 'waiting_for_osu': return 'Waiting for osu! to close'
+    case 'process_check_unavailable': return 'Unable to detect whether osu! is running'
+    case 'analyzing': return 'Analyzing a queued replay'
+    default: return 'Waiting for new replay exports'
+  }
+})
+let updates: EventSource | null = null
+let lastRevision: ReplayRevision | null = null
+let reconnected = false
+let reconnectNeeded = false
+let updateTimer: ReturnType<typeof setTimeout> | null = null
+let refreshReplayList = false
+let refreshProgress = false
 
-const fallbackUser: UserPayload = {
-  username: (runtimeConfig.public as any)?.osuTargetUser || 'chlokun',
-  avatar: 'https://a.ppy.sh/6829235?1680000000.jpeg',
-  rank: 852341,
-  pp: 1450,
-  playcount: 12840,
-  country: 'KR',
-  online: true,
-  accuracy: 97.42,
-  countryRank: 512,
-  rankHistory: [930000, 890000, 870000, 860000, 855000, 852341],
-  gradeCounts: { ssh: 2, ss: 14, sh: 8, s: 42, a: 120, b: 64, c: 32, d: 18 },
-  source: 'mock'
+onMounted(() => {
+  if (!localDashboard || !window.EventSource) return
+  updates = new EventSource('/api/replays/events')
+  updates.onopen = () => { reconnected = reconnectNeeded }
+  updates.onerror = () => { reconnectNeeded = lastRevision !== null }
+  updates.addEventListener('revision', (event) => {
+    try {
+      const revision = JSON.parse((event as MessageEvent).data) as ReplayRevision
+      if (!Number.isSafeInteger(revision.replays_revision) || !Number.isSafeInteger(revision.metrics_revision)) return
+      refreshReplayList ||= reconnected || revision.replays_revision !== (lastRevision?.replays_revision ?? 0)
+      refreshProgress ||= refreshReplayList || revision.metrics_revision !== (lastRevision?.metrics_revision ?? 0)
+      lastRevision = revision
+      deferred.value = revision.deferred_status ?? null
+      reconnected = reconnectNeeded = false
+      if (updateTimer === null && (refreshReplayList || refreshProgress)) updateTimer = setTimeout(applyRevision, 250)
+    } catch { /* Ignore incomplete revision events. */ }
+  })
+})
+onBeforeUnmount(() => {
+  updates?.close()
+  if (updateTimer !== null) clearTimeout(updateTimer)
+})
+
+function applyRevision() {
+  if (refreshReplayList) {
+    replayRevision.value += 1
+    void refreshCachedProfile()
+  }
+  if (refreshProgress) progressRevision.value += 1
+  updateTimer = null
+  refreshReplayList = refreshProgress = false
 }
 
-const fallbackRecent: ScorePayload[] = [
-  { id: 'r1', title: 'Blue Zenith', difficulty: 'FOUR DIMENSIONS', rank: 'A', pp: 238.5, accuracy: 98.42 },
-  { id: 'r2', title: 'Freedom Dive', difficulty: 'Another', rank: 'F', pp: 0, accuracy: 76.13 }
-]
-
-const fallbackBest: ScorePayload[] = [
-  { id: 'b1', title: 'The Big Black', difficulty: 'Black Another', rank: 'SS', pp: 412.7, accuracy: 99.31 },
-  { id: 'b2', title: 'Hollow Wings', difficulty: 'Recollection', rank: 'S', pp: 368.2, accuracy: 98.77 }
-]
-
-const fallbackPinned: ScorePayload[] = []
-
-const fallbackMostPlayed: MostPlayedPayload[] = [
-  { id: 'm1', title: 'Blue Zenith', difficulty: 'FOUR DIMENSIONS', playcount: 1204 },
-  { id: 'm2', title: 'Freedom Dive', difficulty: 'Another', playcount: 987 },
-  { id: 'm3', title: 'Hollow Wings', difficulty: 'Recollection', playcount: 612 }
-]
-
-const fallbackFirsts: ScorePayload[] = []
-
-const fallbackActivity: ActivityPayload[] = [
-  { id: 'a1', type: 'medal', text: 'Unlocked medal: Medal of Tenacity', created_at: '2024-06-01T00:00:00Z' },
-  { id: 'a2', type: 'play', text: 'Set a new top play on Galaxy Collapse', created_at: '2024-06-03T00:00:00Z' }
-]
-
 type ApiPayload = {
-  user: UserPayload
+  user: UserPayload | null
   recent: ScorePayload[]
   best: ScorePayload[]
   pinned: ScorePayload[]
@@ -130,59 +146,48 @@ type ApiPayload = {
   activity: ActivityPayload[]
   last_updated?: number
   errors?: string[]
-  source: 'live' | 'mock' | 'cached'
+  source: 'live' | 'cached' | 'unavailable' | 'mock'
 }
 
-const { data, pending, error, refresh } = await useAsyncData<ApiPayload>('osu-user', () => $fetch<ApiPayload>('/api/user'), {
-  default: () => ({
-    user: fallbackUser,
-    recent: fallbackRecent,
-    best: fallbackBest,
-    pinned: fallbackPinned,
-    firsts: fallbackFirsts,
-    most_played: fallbackMostPlayed,
-    activity: fallbackActivity,
-    last_updated: Date.now(),
-    errors: [],
-    source: 'mock'
-  } satisfies ApiPayload)
+const { data, pending, error, refresh } = await useAsyncData<ApiPayload>(
+  'osu-user', () => $fetch<ApiPayload>('/api/user'), { server: false }
+)
+async function refreshCachedProfile() {
+  if (!data.value?.user || pending.value) return
+  try {
+    const cached = await $fetch<ApiPayload>('/api/user', { query: { cache_only: true } })
+    if (!pending.value && cached.user) data.value = cached
+  } catch { /* Preserve the available profile if the cache cannot be refreshed. */ }
+}
+
+const profile = computed(() => data.value?.source === 'mock' ? null : data.value)
+const user = computed(() => profile.value?.user ?? null)
+const avatarFailed = ref(false)
+const avatar = computed(() => {
+  const url = user.value?.avatar
+  return url && !avatarFailed.value && (!localDashboard || /^\/(?!\/)/.test(url)) ? url : null
 })
-
-const isDev = import.meta.dev
-const isProdBuild = !import.meta.dev
-const refreshIntervalMs = isDev ? 0 : 10 * 60_000
-let refreshTimer: ReturnType<typeof setInterval> | null = null
-
-onMounted(() => {
-  if (refreshIntervalMs > 0) {
-    refreshTimer = setInterval(() => refresh(), refreshIntervalMs)
-  }
-  window.addEventListener('keydown', handleKeydown)
-})
-
-onBeforeUnmount(() => {
-  if (refreshTimer) clearInterval(refreshTimer)
-  window.removeEventListener('keydown', handleKeydown)
-})
-
-const user = computed(() => data.value?.user ?? fallbackUser)
-const recent = computed(() => data.value?.recent ?? fallbackRecent)
-const best = computed(() => data.value?.best ?? fallbackBest)
-const pinned = computed(() => data.value?.pinned ?? fallbackPinned)
-const firsts = computed(() => data.value?.firsts ?? fallbackFirsts)
-const mostPlayed = computed(() => data.value?.most_played ?? fallbackMostPlayed)
-const activity = computed(() => data.value?.activity ?? fallbackActivity)
-const errorsList = computed(() => data.value?.errors ?? [])
-const lastUpdated = computed(() => data.value?.last_updated)
+watch(() => [user.value?.id, user.value?.avatar, profile.value?.last_updated], () => { avatarFailed.value = false })
+const profilePresence = computed(() => profile.value?.source === 'live' && user.value?.online != null
+  ? (user.value.online ? 'Online' : 'Offline') : (profile.value?.source === 'cached' && user.value
+    ? 'Cached profile' : user.value ? 'Presence unavailable' : 'Profile unavailable'))
+const onlineDot = computed(() => profilePresence.value === 'Online'
+  ? 'bg-emerald-400 shadow-[0_0_0_6px_rgba(16,185,129,0.18)]' : profilePresence.value === 'Offline'
+    ? 'bg-rose-400 shadow-[0_0_0_6px_rgba(248,113,113,0.18)]' : 'bg-zinc-500')
+const recent = computed(() => profile.value?.recent ?? [])
+const best = computed(() => profile.value?.best ?? [])
+const pinned = computed(() => profile.value?.pinned ?? [])
+const firsts = computed(() => profile.value?.firsts ?? [])
+const mostPlayed = computed(() => profile.value?.most_played ?? [])
+const activity = computed(() => profile.value?.activity ?? [])
+const errorsList = computed(() => profile.value?.errors ?? [])
+const lastUpdated = computed(() => profile.value?.last_updated)
 const statusMeta = computed(() => {
   const ts = lastUpdated.value
-  const minutes = ts ? Math.floor((Date.now() - ts) / 60000) : null
-  const isCached = data.value?.source === 'cached'
-  return {
-    label: isCached ? 'Cached' : 'Live',
-    detail: isCached && minutes !== null ? `Updated ${minutes}m ago` : 'Fresh pull',
-    tone: isCached ? 'cached' : 'live'
-  }
+  const detail = ts && Number.isFinite(ts) ? new Date(ts).toLocaleString() : ''
+  if (profile.value?.source === 'cached') return { label: 'Cached', detail, tone: 'cached' }
+  if (user.value) return { label: 'Live', detail, tone: 'live' }
+  return { label: pending.value ? 'Loading profile…' : 'Profile unavailable', detail: '', tone: 'unavailable' }
 })
 
 const flagSvgs = import.meta.glob('../node_modules/flagpack-core/svg/m/*.svg', {
@@ -220,7 +225,7 @@ const countryName = computed(() => {
 const profileUrl = computed(() => {
   const u = user.value
   if (!u) return 'https://osu.ppy.sh/users'
-  if ((u as any).id != null) return `https://osu.ppy.sh/users/${(u as any).id}`
+  if (u.id != null) return `https://osu.ppy.sh/users/${u.id}`
   const name = u.username || ''
   return `https://osu.ppy.sh/users/${encodeURIComponent(name)}`
 })
@@ -234,28 +239,29 @@ function countryToFlag(country?: string | null) {
   return String.fromCodePoint(...cc.split('').map((c) => A + c.charCodeAt(0) - offset))
 }
 
-const gradeCounts = computed(() => user.value.gradeCounts ?? {})
+const gradeCounts = computed(() => user.value?.gradeCounts ?? {})
 
 const gradeBadges = computed(() => [
-  { label: 'SSH', value: gradeCounts.value.ssh ?? 0, tone: 'badge-ss' },
-  { label: 'SS', value: gradeCounts.value.ss ?? 0, tone: 'badge-ss' },
-  { label: 'SH', value: gradeCounts.value.sh ?? 0, tone: 'badge-s' },
-  { label: 'S', value: gradeCounts.value.s ?? 0, tone: 'badge-s' },
-  { label: 'A', value: gradeCounts.value.a ?? 0, tone: 'badge-a' },
-  { label: 'B', value: gradeCounts.value.b ?? 0, tone: 'badge-b' },
-  { label: 'C', value: gradeCounts.value.c ?? 0, tone: 'badge-c' },
-  { label: 'D', value: gradeCounts.value.d ?? 0, tone: 'badge-d' }
+  { label: 'SSH', value: gradeCounts.value.ssh, tone: 'badge-ss' },
+  { label: 'SS', value: gradeCounts.value.ss, tone: 'badge-ss' },
+  { label: 'SH', value: gradeCounts.value.sh, tone: 'badge-s' },
+  { label: 'S', value: gradeCounts.value.s, tone: 'badge-s' },
+  { label: 'A', value: gradeCounts.value.a, tone: 'badge-a' },
+  { label: 'B', value: gradeCounts.value.b, tone: 'badge-b' },
+  { label: 'C', value: gradeCounts.value.c, tone: 'badge-c' },
+  { label: 'D', value: gradeCounts.value.d, tone: 'badge-d' }
 ])
 
 const stats = computed(() => [
-  { label: 'Performance', value: `${Math.round(user.value.pp ?? 0)} pp` },
-  { label: 'Accuracy', value: user.value.accuracy != null ? `${user.value.accuracy.toFixed(2)}%` : '—' },
-  { label: 'Playcount', value: user.value.playcount?.toLocaleString() ?? '—' },
-  { label: 'Country Rank', value: user.value.countryRank ? `#${user.value.countryRank.toLocaleString()} (${user.value.country})` : '—' }
+  { label: 'Performance', value: user.value?.pp != null ? `${Math.round(user.value.pp)} pp` : '—' },
+  { label: 'Accuracy', value: user.value?.accuracy != null ? `${user.value.accuracy.toFixed(2)}%` : '—' },
+  { label: 'Playcount', value: user.value?.playcount?.toLocaleString() ?? '—' },
+  { label: 'Country Rank', value: user.value?.countryRank ? `#${user.value.countryRank.toLocaleString()} (${user.value.country})` : '—' }
 ])
 
 const milestoneStatus = computed(() => {
-  const rank = user.value.rank ?? 0
+  const rank = user.value?.rank
+  if (!rank) return null
   const windowStart = Math.max(1, Math.floor(rank / 10000) * 10000)
   const distance = Math.max(0, rank - windowStart)
   const progressPercent = Math.min(100, (10000 - distance) / 100)
@@ -284,9 +290,9 @@ const rankClass = (rank: string | null | undefined) => {
 
 const isFail = (rank: string | null | undefined) => rank === 'F'
 
-const scoreMods = (score: any): string[] => {
-  const arr = score?.mods_list
-  if (Array.isArray(arr)) return arr.filter((m: any) => typeof m === 'string' && m)
+const scoreMods = (score: ScorePayload): string[] => {
+  if (score.mods_list) return score.mods_list
+  if (Array.isArray(score.mods)) return score.mods.map(mod => mod.acronym)
 
   // Fallback: bitmask
   const mods = typeof score?.mods === 'number' ? score.mods : Number(score?.mods)
@@ -317,7 +323,7 @@ const modBadgeClass = (mod: string) => {
   return `${base} ${tone[mod] || 'border-white/15 bg-white/5 text-white/80'}`
 }
 
-const rankHistory = computed(() => user.value.rankHistory || [])
+const rankHistory = computed(() => user.value?.rankHistory || [])
 
 const chartRef = ref<SVGSVGElement | null>(null)
 const graphHover = ref<{
@@ -328,42 +334,10 @@ const graphHover = ref<{
   rankLabel: string
 } | null>(null)
 
-const filteredRecent = computed(() => {
-  // Deduplicate by beatmap checksum as the primary key.
-  // If multiple entries exist for the same map, keep the most recent.
-  const byChecksum = new Map<string, ScorePayload>()
-  const fallback: ScorePayload[] = []
-
-  for (const s of recent.value) {
-    const checksum = String((s as any)?.beatmap?.checksum || (s as any)?.beatmap_md5 || '').toLowerCase()
-    if (!checksum) {
-      fallback.push(s)
-      continue
-    }
-
-    const prev = byChecksum.get(checksum)
-    if (!prev) {
-      byChecksum.set(checksum, s)
-      continue
-    }
-
-    const tPrev = prev.created_at ? Date.parse(prev.created_at) : 0
-    const tCur = s.created_at ? Date.parse(s.created_at) : 0
-    if (tCur >= tPrev) byChecksum.set(checksum, s)
-  }
-
-  const deduped = [...byChecksum.values(), ...fallback]
-  return deduped.sort((a, b) => {
-    const ta = a.created_at ? Date.parse(a.created_at) : 0
-    const tb = b.created_at ? Date.parse(b.created_at) : 0
-    return tb - ta
-  })
-})
 const firstsHighlighted = computed(() => firsts.value)
 const totalPlaycount = computed(() => {
-  const userTotal = user.value.playcount ?? 0
-  const listTotal = mostPlayed.value.reduce((sum, m) => sum + m.playcount, 0)
-  return Math.max(1, userTotal || listTotal)
+  const count = user.value?.playcount ?? 0
+  return count > 0 ? count : null
 })
 
 const tabs = [
@@ -403,6 +377,7 @@ onBeforeUnmount(() => {
 
 // keep the URL fragment in sync with the active tab
 watch(activeTab, (val) => {
+  if (val !== 'history') historyMap.value = null
   const frag = val === 'deep' ? 'deep-stats' : val
   try {
     history.replaceState(null, '', `#${frag}`)
@@ -411,146 +386,64 @@ watch(activeTab, (val) => {
   }
 })
 
+const scoreTitle = (score: ScorePayload) => score.beatmapset?.title || score.beatmap?.title || score.title || 'Unknown beatmap'
+const scoreVersion = (score: ScorePayload) => score.beatmap?.version || score.difficulty
+const scoreCover = (score: ScorePayload) => score.beatmapset?.id || score.beatmap?.beatmapset_id || score.beatmapset_id || score.beatmapsetId || 0
+const scoreReplay = (score: ScorePayload) => replayDigest(score.replay_digest ?? score.replay_id)
 const deepScores = computed(() => {
-  const pool = [
-    ...filteredRecent.value,
-    ...best.value,
-    ...pinned.value,
-    ...firsts.value
-  ]
-  const withStats = pool.filter((s) => s.deep_stats)
-
-  // Primary key: beatmap checksum. Keep the newest entry per map.
-  const byChecksum = new Map<string, typeof withStats[number]>()
-  const fallbacks: typeof withStats = [] as any
-
-  for (const s of withStats) {
-    const checksum = String((s as any)?.beatmap?.checksum || (s as any)?.beatmap_md5 || '').toLowerCase()
-    if (!checksum) {
-      fallbacks.push(s)
-      continue
-    }
-
-    const prev = byChecksum.get(checksum)
-    if (!prev) {
-      byChecksum.set(checksum, s)
-      continue
-    }
-
-    const tPrev = prev.created_at ? Date.parse(prev.created_at) : 0
-    const tCur = s.created_at ? Date.parse(s.created_at) : 0
-    if (tCur >= tPrev) byChecksum.set(checksum, s)
-  }
-
-  const dedup = [...byChecksum.values(), ...fallbacks]
-  return dedup.sort((a, b) => {
-    const ta = a.created_at ? Date.parse(a.created_at) : 0
-    const tb = b.created_at ? Date.parse(b.created_at) : 0
-    return tb - ta
-  })
+  const linked = [...recent.value, ...best.value, ...pinned.value, ...firsts.value]
+    .flatMap(score => { const digest = scoreReplay(score); return digest ? [[digest, score] as const] : [] })
+  return [...new Map(linked).values()].sort((first, second) =>
+    Date.parse(second.created_at ?? '') - Date.parse(first.created_at ?? ''))
 })
-
-const scoreTitle = (s: ScorePayload) => s.beatmapset?.title || s.beatmap?.title || s.title
-const scoreVersion = (s: ScorePayload) => s.beatmap?.version || s.difficulty
-
+const selectedReplay = ref<string | null>(null)
 const selectedScore = ref<ScorePayload | null>(null)
-const detailTab = ref<'timing' | 'stamina' | 'choke'>('timing')
+const analysisPanel = ref<HTMLElement | null>(null)
+const drawerReport = shallowRef<ReplaySummary | null>(null)
+const cardTiming = shallowRef(new Map<string, ReplayCardTiming>())
+const scoreTiming = (score: ScorePayload) => cardTiming.value.get(scoreReplay(score) ?? '')
 
-const openDetail = (score: ScorePayload) => {
-  if (!score.deep_stats) return
+function showDrawerReport(report: ReplaySummary) {
+  const digest = selectedReplay.value
+  if (!digest || report.replay_digest !== digest) return
+  drawerReport.value = report
+  const timing = report.beatmap?.timing ?? report.beatmap?.staged_timing
+  if (!timing) return
+  const cached = new Map(cardTiming.value)
+  cached.delete(digest)
+  cached.set(digest, {
+    errors: timing.events?.slice(0, 400).map(event => event.offset_ms) ?? [],
+    estimatedUr: timing.estimated_ur
+  })
+  if (cached.size > 24) cached.delete(cached.keys().next().value!)
+  cardTiming.value = cached
+}
+const drawerTitle = computed(() => drawerReport.value?.beatmap?.title || selectedScore.value?.title || drawerReport.value?.metadata.Name || 'Replay analysis')
+const drawerDifficulty = computed(() => drawerReport.value?.beatmap?.difficulty || selectedScore.value?.difficulty)
+const drawerTiming = computed(() => drawerReport.value?.beatmap?.timing ?? drawerReport.value?.beatmap?.staged_timing)
+const drawerUr = computed(() => drawerTiming.value?.estimated_ur?.toFixed(1))
+let detailTrigger: HTMLElement | null = null
+
+async function selectReplay(digest: string | null, score: ScorePayload | null = null) {
+  if (!digest) return
+  detailTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
   selectedScore.value = score
-  detailTab.value = 'timing'
+  drawerReport.value = null
+  selectedReplay.value = digest
+  await nextTick()
+  analysisPanel.value?.focus()
 }
-
-const closeDetail = () => {
-  selectedScore.value = null
+async function closeDetail() {
+  selectedReplay.value = null
+  drawerReport.value = null
+  await nextTick()
+  detailTrigger?.focus()
 }
-
-const handleKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'Escape') closeDetail()
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && selectedReplay.value) closeDetail()
 }
-
-const detailHitErrors = computed(() => selectedScore.value?.deep_stats?.hit_errors || [])
-const detailStamina = computed(() => selectedScore.value?.deep_stats?.stamina || [])
-const detailEvents = computed(() => selectedScore.value?.deep_stats?.hit_error_events || [])
-const detailDuration = computed(() => {
-  if (detailEvents.value.length) {
-    const last = detailEvents.value.at(-1)
-    return Math.max(last?.time || 0, detailEvents.value.length * 0.4)
-  }
-  return detailHitErrors.value.length * 0.4
-})
-
-const chokeTimestamp = computed(() => selectedScore.value?.deep_stats?.choke_timestamp ?? null)
-const stressFactor = computed(() => selectedScore.value?.deep_stats?.stress_factor ?? null)
-
-const hitErrorHistogram = computed(() => {
-  const values = detailHitErrors.value
-  if (!values.length) return [] as { x0: number; x1: number; count: number }[]
-  const min = -150
-  const max = 150
-  const bins = 20
-  const width = (max - min) / bins
-  const counts = Array.from({ length: bins }, () => 0)
-  values.forEach((v) => {
-    const clamped = Math.max(min, Math.min(max, v))
-    const idx = Math.min(bins - 1, Math.max(0, Math.floor((clamped - min) / width)))
-    counts[idx] = (counts[idx] ?? 0) + 1
-  })
-  return counts.map((c, i) => ({ x0: min + i * width, x1: min + (i + 1) * width, count: c }))
-})
-
-const heatmapBuckets = computed(() => {
-  const events = detailEvents.value
-  if (!events.length) return [] as { start: number; end: number; variance: number }[]
-  const bucketCount = 16
-  const duration = detailDuration.value || 1
-  const bucketSize = duration / bucketCount
-  const buckets = Array.from({ length: bucketCount }, (_v, idx) => ({ start: idx * bucketSize, end: (idx + 1) * bucketSize, values: [] as number[] }))
-  events.forEach((ev) => {
-    const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor(ev.time / bucketSize)))
-    const bucket = buckets[idx]
-    if (!bucket) return
-    bucket.values.push(ev.offset)
-  })
-  return buckets.map((b) => {
-    if (!b.values.length) return { start: b.start, end: b.end, variance: 0 }
-    const mean = b.values.reduce((s, v) => s + v, 0) / b.values.length
-    const variance = b.values.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / b.values.length
-    return { start: b.start, end: b.end, variance }
-  })
-})
-
-const maxHeatVariance = computed(() => Math.max(1, ...heatmapBuckets.value.map((b) => b.variance)))
-const hottestBucketIndex = computed(() => {
-  let idx = -1
-  let best = -1
-  heatmapBuckets.value.forEach((b, i) => {
-    if (b.variance > best) {
-      best = b.variance
-      idx = i
-    }
-  })
-  return idx
-})
-
-const staminaSeries = computed(() => {
-  const events = detailEvents.value
-  if (events.length > 1) {
-    return events
-      .slice(1)
-      .map((ev, idx) => {
-        const prev = events[idx]
-        if (!prev) return null
-        const delta = Math.max(0.01, ev.time - prev.time)
-        const bpm = 60 / delta
-        return { t: ev.time, bpm }
-      })
-      .filter((v): v is { t: number; bpm: number } => v != null)
-  }
-  const spacing = detailHitErrors.value.length ? detailDuration.value / Math.max(1, detailHitErrors.value.length) : 0.4
-  return detailHitErrors.value.map((_v, idx) => ({ t: idx * spacing, bpm: 60 / Math.max(0.01, spacing) }))
-})
+onMounted(() => window.addEventListener('keydown', handleKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 const chartWidth = 360
 const chartHeight = 140
@@ -706,7 +599,7 @@ const onGraphLeave = () => {
 </script>
 
 <template>
-  <div class="min-h-screen bg-black text-white">
+  <div class="min-h-screen bg-black text-white" :inert="selectedReplay != null">
     <div class="mx-auto flex min-h-screen max-w-5xl flex-col items-center justify-center px-6 py-12">
       <div class="w-full space-y-8">
         <div
@@ -718,7 +611,7 @@ const onGraphLeave = () => {
             <div class="min-w-0">
               <p class="text-sm font-semibold tracking-tight">osu!dash is still in development</p>
               <p class="mt-1 text-xs leading-relaxed text-orange-100/90">
-                Production disables live data pulling in favor of cached data to reduce Osu!'s api load.
+                The dashboard runs locally. osu! profile synchronization is optional.
               </p>
             </div>
             <!-- <span class="inline-flex items-center rounded-full border border-orange-300/30 bg-orange-400/10 px-3 py-1 text-[11px] font-semibold text-orange-100">
@@ -731,18 +624,20 @@ const onGraphLeave = () => {
           <div class="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
             <div class="flex items-center gap-4">
               <div class="relative h-20 w-20 overflow-hidden rounded-full border border-white/15 bg-black shadow-[0_0_40px_rgba(255,255,255,0.06)]">
-                <img :src="user.avatar" :alt="user.username" class="h-full w-full object-cover" />
+                <img v-if="avatar" :src="avatar" :alt="user?.username || ''" class="h-full w-full object-cover" @error="avatarFailed = true" />
+                <span v-else-if="user" aria-hidden="true" class="grid h-full place-items-center text-2xl font-semibold text-zinc-400">{{ user.username.slice(0, 1).toUpperCase() }}</span>
                 <span
                   class="absolute bottom-1 right-1 h-3 w-3 rounded-full"
-                  :class="user.online ? 'bg-emerald-400 shadow-[0_0_0_6px_rgba(16,185,129,0.18)]' : 'bg-rose-400 shadow-[0_0_0_6px_rgba(248,113,113,0.18)]'"
+                  :class="onlineDot"
                 />
               </div>
               <div class="space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <h1 class="text-3xl font-semibold tracking-tight flex items-center gap-2">
-                    <a :href="profileUrl" target="_blank" rel="noreferrer" class="hover:underline decoration-white/30">
+                    <a v-if="user" :href="profileUrl" target="_blank" rel="noreferrer" class="hover:underline decoration-white/30">
                       {{ user.username }}
                     </a>
+                    <span v-else>osu!dash</span>
                     <span v-if="countryFlagUrl || countryFlagEmoji" class="relative inline-flex items-center group">
                       <img
                         v-if="countryFlagUrl"
@@ -769,9 +664,9 @@ const onGraphLeave = () => {
               <div class="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-[13px] text-zinc-200 transition-all duration-500 ease-out hover:border-white/30">
                 <span
                   class="h-2 w-2 rounded-full"
-                  :class="user.online ? 'bg-emerald-400 shadow-[0_0_0_6px_rgba(16,185,129,0.18)]' : 'bg-rose-400 shadow-[0_0_0_6px_rgba(248,113,113,0.18)]'"
+                  :class="onlineDot"
                 />
-                <span>{{ user.online ? 'Online' : 'Offline' }}</span>
+                <span>{{ profilePresence }}</span>
               </div>
             </div>
           </div>
@@ -779,7 +674,7 @@ const onGraphLeave = () => {
           <div class="mt-8 grid gap-6 lg:grid-cols-[1.1fr,0.9fr]">
             <div class="space-y-4">
               <p class="text-sm text-zinc-400">Global Rank</p>
-              <p class="text-6xl font-semibold tracking-tighter text-white">{{ user.rank ? `#${user.rank.toLocaleString()}` : '—' }}</p>
+              <p class="text-6xl font-semibold tracking-tighter text-white">{{ user?.rank ? `#${user.rank.toLocaleString()}` : '—' }}</p>
               <!-- <p class="text-sm text-zinc-500">Precision-cut hero card with breathable spacing.</p> -->
             </div>
             <div class="space-y-3">
@@ -788,11 +683,11 @@ const onGraphLeave = () => {
                 <div class="relative h-7 overflow-hidden rounded-full bg-zinc-950/80">
                   <div
                     class="absolute inset-y-0 left-0 z-0 rounded-full bg-white/35 transition-all duration-700 ease-out"
-                    :style="{ width: `${milestoneStatus.progressPercent.toFixed(1)}%` }"
+                    :style="{ width: `${(milestoneStatus?.progressPercent ?? 0).toFixed(1)}%` }"
                   />
                   <div class="pointer-events-none absolute inset-0 z-10 flex items-center justify-between px-5 text-sm font-semibold text-zinc-200 drop-shadow-[0_1px_1px_rgba(0,0,0,0.65)]">
-                    <span>{{ milestoneStatus.label }}</span>
-                    <span>{{ milestoneStatus.distance.toLocaleString() }} to go</span>
+                    <span>{{ milestoneStatus?.label || 'Rank unavailable' }}</span>
+                    <span v-if="milestoneStatus">{{ milestoneStatus.distance.toLocaleString() }} to go</span>
                   </div>
                 </div>
               </div>
@@ -841,17 +736,19 @@ const onGraphLeave = () => {
             <span class="inline-flex items-baseline gap-1 leading-none">
               <span class="text-sm font-semibold">{{ badge.label }}</span>
               <span aria-hidden="true">·</span>
-                <span class="text-sm font-light text-zinc-300">{{ badge.value.toLocaleString() }}</span>
+                <span class="text-sm font-light text-zinc-300">{{ badge.value?.toLocaleString() ?? '—' }}</span>
             </span>
           </div>
         </div>
 
         <div class="silky-in rounded-2xl border border-white/10 bg-zinc-950/80 p-2 backdrop-blur" style="--i: 4">
-          <div class="flex rounded-2xl bg-zinc-900 p-1 text-sm font-semibold">
+          <div class="flex rounded-2xl bg-zinc-900 p-1 text-sm font-semibold max-[360px]:flex-wrap">
             <button
               v-for="tab in tabs"
               :key="tab.id"
-              class="flex-1 rounded-2xl px-4 py-2 transition-all duration-300"
+              type="button"
+              :aria-pressed="activeTab === tab.id"
+              class="flex-1 rounded-2xl px-4 py-2 transition-all duration-300 max-[360px]:basis-[45%] max-[360px]:px-2"
               :class="activeTab === tab.id ? 'bg-white text-black shadow' : 'text-zinc-400 hover:text-white'"
               @click="activeTab = tab.id as typeof activeTab"
             >
@@ -949,10 +846,10 @@ const onGraphLeave = () => {
                 class="relative rounded-2xl border border-yellow-200/60 bg-zinc-900/50 p-4 shadow-[0_0_30px_rgba(255,255,255,0.2)]"
               >
                 <button
-                  v-if="score.deep_stats"
+                  v-if="localDashboard && scoreReplay(score)"
                   class="absolute right-3 top-3 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/5 text-zinc-500 backdrop-blur transition hover:border-white/60 hover:text-white hover:shadow-[0_0_14px_rgba(255,255,255,0.6)] cursor-pointer"
                   aria-label="Open deep stats"
-                  @click.stop="openDetail(score)"
+                  @click.stop="selectReplay(scoreReplay(score), score)"
                 >
                   >
                 </button>
@@ -970,19 +867,23 @@ const onGraphLeave = () => {
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="space-y-2">
                 <p class="text-lg font-semibold tracking-tight text-white">Recent plays</p>
-                <p class="text-xs text-zinc-500">Archived Plays: {{ recent.length }}</p>
+                <p class="text-xs text-zinc-500">Archived Plays: {{ profile ? recent.length : '—' }}</p>
               </div>
             </div>
             <div class="mt-6 max-h-150 space-y-2 overflow-y-auto pr-1">
+              <div v-if="!recent.length" class="flex flex-wrap items-center justify-between gap-2 text-sm text-zinc-400">
+                <p>{{ profile?.user ? 'No recent plays.' : 'Recent profile plays are unavailable.' }}</p>
+                <button v-if="localDashboard" type="button" class="rounded-xl border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10" @click="activeTab = 'history'">Open replay history</button>
+              </div>
               <div
-                v-for="score in filteredRecent"
-                :key="(score as any).beatmap?.checksum || (score as any).beatmap_md5 || score.id"
+                v-for="score in recent"
+                :key="score.id"
                 class="group relative overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/40 p-4 backdrop-blur transition-all duration-500 ease-out hover:-translate-y-px hover:border-white/30"
                 :class="isFail(score.rank) ? 'opacity-60' : ''"
               >
                 <div class="absolute inset-0 opacity-20">
                   <BeatmapCover
-                    :id="(score as any).beatmapset?.id || (score as any).beatmap?.beatmapset_id || (score as any).beatmapset_id || (score as any).beatmapsetId || 0"
+                    :id="scoreCover(score)"
                     :alt="scoreTitle(score)"
                   />
                 </div>
@@ -992,8 +893,8 @@ const onGraphLeave = () => {
                     <p class="truncate text-sm font-semibold text-white">{{ scoreTitle(score) }}</p>
                     <p class="truncate text-xs text-zinc-400">{{ scoreVersion(score) }}</p>
                     <p class="text-[11px] text-zinc-500">{{ score.created_at ? new Date(score.created_at).toLocaleString() : '' }}</p>
-                    <div v-if="score.deep_stats?.hit_errors?.length" class="mt-2">
-                      <HitErrorBar :hit-errors="score.deep_stats.hit_errors" />
+                    <div v-if="scoreTiming(score)?.errors.length" class="mt-2" title="Estimated from replay inputs">
+                      <HitErrorBar :hit-errors="scoreTiming(score)?.errors" />
                     </div>
                   </div>
                   <div class="flex items-center gap-4">
@@ -1005,15 +906,13 @@ const onGraphLeave = () => {
                     <div v-if="scoreMods(score).length" class="flex flex-wrap justify-end gap-1">
                       <span v-for="m in scoreMods(score)" :key="m" :class="modBadgeClass(m)">{{ m }}</span>
                     </div>
-                    <span v-if="score.deep_stats?.ur != null" class="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[11px] text-white/90">
-                      ⚡ {{ score.deep_stats.ur.toFixed(1) }} UR
-                    </span>
+                      <span v-if="scoreTiming(score)?.estimatedUr != null" class="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[11px] text-white/90" title="Estimated unstable rate">⚡ {{ scoreTiming(score)?.estimatedUr?.toFixed(1) }} UR</span>
                     </div>
                     <button
-                      v-if="score.deep_stats"
+                      v-if="localDashboard && scoreReplay(score)"
                       class="text-zinc-500 group-hover:text-white transition-colors p-2 cursor-pointer"
                       aria-label="Open deep stats"
-                      @click.stop="openDetail(score)"
+                      @click.stop="selectReplay(scoreReplay(score), score)"
                     >
                       >
                     </button>
@@ -1037,15 +936,15 @@ const onGraphLeave = () => {
                 class="group relative overflow-hidden rounded-2xl border border-white/20 bg-zinc-900/60 p-4 shadow-[0_0_25px_rgba(255,255,255,0.25)] backdrop-blur transition-all duration-500 ease-out hover:-translate-y-1 hover:border-white/40"
               >
                 <button
-                  v-if="score.deep_stats"
+                  v-if="localDashboard && scoreReplay(score)"
                   class="absolute right-3 top-3 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/5 text-zinc-500 backdrop-blur transition hover:border-white/60 hover:text-white hover:shadow-[0_0_14px_rgba(255,255,255,0.6)] cursor-pointer"
                   aria-label="Open deep stats"
-                  @click.stop="openDetail(score)"
+                  @click.stop="selectReplay(scoreReplay(score), score)"
                 >
                   >
                 </button>
                 <BeatmapCover
-                  :id="(score as any).beatmapset?.id || (score as any).beatmap?.beatmapset_id || (score as any).beatmapset_id || (score as any).beatmapsetId || 0"
+                  :id="scoreCover(score)"
                   :alt="score.title"
                 />
                 <div class="absolute inset-0 bg-linear-to-r from-black/85 via-black/65 to-transparent" />
@@ -1076,16 +975,17 @@ const onGraphLeave = () => {
               </div>
             </div>
             <div class="mt-6 space-y-2">
+              <p v-if="!best.length" class="text-sm text-zinc-400">{{ profile?.user ? 'No top plays.' : 'Top plays are unavailable.' }}</p>
               <div
                 v-for="score in best"
                 :key="score.id"
                 class="relative flex items-center justify-between rounded-2xl border border-white/10 bg-zinc-900/40 px-4 py-3 backdrop-blur transition-all duration-500 ease-out hover:translate-x-1 hover:border-white/30"
               >
                 <button
-                  v-if="score.deep_stats"
+                  v-if="localDashboard && scoreReplay(score)"
                   class="absolute right-3 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/5 text-zinc-500 backdrop-blur transition hover:border-white/60 hover:text-white hover:shadow-[0_0_14px_rgba(255,255,255,0.6)] cursor-pointer"
                   aria-label="Open deep stats"
-                  @click.stop="openDetail(score)"
+                  @click.stop="selectReplay(scoreReplay(score), score)"
                 >
                   >
                 </button>
@@ -1111,6 +1011,7 @@ const onGraphLeave = () => {
               </div>
             </div>
             <div class="mt-6 space-y-3">
+              <p v-if="!mostPlayed.length" class="text-sm text-zinc-400">{{ profile?.user ? 'No most-played maps.' : 'Most-played maps are unavailable.' }}</p>
               <div
                 v-for="mp in mostPlayed"
                 :key="mp.id"
@@ -1119,10 +1020,10 @@ const onGraphLeave = () => {
                 <div class="flex items-center justify-between text-sm text-white">
                   <span class="truncate">{{ mp.title }} <span class="text-zinc-500">{{ mp.difficulty }}</span></span>
                   <span class="text-zinc-300">
-                    {{ mp.playcount.toLocaleString() }} plays · {{ ((mp.playcount / totalPlaycount) * 100).toFixed(1) }}%
+                    {{ mp.playcount.toLocaleString() }} plays<template v-if="totalPlaycount"> · {{ ((mp.playcount / totalPlaycount) * 100).toFixed(1) }}%</template>
                   </span>
                 </div>
-                <div class="h-2 rounded-full bg-zinc-800">
+                <div v-if="totalPlaycount" class="h-2 rounded-full bg-zinc-800">
                   <div
                     class="h-full rounded-full bg-white transition-all duration-500 ease-out"
                     :style="{ width: `${Math.min(100, (mp.playcount / totalPlaycount) * 100).toFixed(1)}%` }"
@@ -1140,6 +1041,7 @@ const onGraphLeave = () => {
               </div>
             </div>
             <div class="mt-6 space-y-4">
+              <p v-if="!activity.length" class="text-sm text-zinc-400">{{ profile?.user ? 'No recent activity.' : 'Profile activity is unavailable.' }}</p>
               <div class="relative pl-6">
                 <div class="absolute left-2 top-0 bottom-0 w-px bg-white/20" />
                 <div
@@ -1156,30 +1058,39 @@ const onGraphLeave = () => {
               </div>
             </div>
           </div>
+
+          <ReplayHistory v-if="localDashboard" :revision="replayRevision" @select="selectReplay" @filter="historyMap = $event" />
+          <div v-if="deferred?.enabled" class="rounded-2xl border border-white/10 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-300" aria-live="polite">
+            <span class="font-semibold text-white">{{ deferredSummary }}</span>
+            <span class="ml-2 text-xs tabular-nums text-zinc-400">{{ deferred.queued }} queued · {{ deferred.analyzed }} analyzed · {{ deferred.unavailable }} unavailable</span>
+          </div>
+          <ReplayProgress v-if="localDashboard" :revision="progressRevision" :beatmap-md5="historyMap" @select="selectReplay" />
+          <LegacyScoreHistory v-if="localDashboard" />
         </div>
 
         <div v-else-if="activeTab === 'deep'" class="space-y-6">
-          <div class="silky-card rounded-3xl border border-white/10 bg-white/5 p-7 backdrop-blur-xl">
+          <div v-if="deepScores.length || !localDashboard" class="silky-card rounded-3xl border border-white/10 bg-white/5 p-7 backdrop-blur-xl">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="space-y-2">
                 <p class="text-xs uppercase tracking-[0.24em] text-zinc-500">Deep Stats</p>
                 <p class="text-lg font-semibold tracking-tight text-white">Replays with analysis</p>
               </div>
-              <p class="text-xs text-zinc-400">{{ deepScores.length }} analyzed plays</p>
+              <p class="text-xs text-zinc-400">{{ deepScores.length }} linked {{ deepScores.length === 1 ? 'replay' : 'replays' }}</p>
             </div>
             <div class="mt-6 space-y-2">
               <div
                 v-for="score in deepScores"
-                :key="(score as any).beatmap?.checksum || (score as any).beatmap_md5 || score.id"
+                :key="scoreReplay(score) || score.id"
                 class="group relative overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/40 p-4 backdrop-blur transition-all duration-500 ease-out hover:-translate-y-px hover:border-white/30 cursor-pointer"
                 role="button"
                 tabindex="0"
-                @click="score.deep_stats && openDetail(score)"
-                @keyup.enter="score.deep_stats && openDetail(score)"
+                @click="selectReplay(scoreReplay(score), score)"
+                @keyup.enter.self="selectReplay(scoreReplay(score), score)"
+                @keydown.space.self.prevent="selectReplay(scoreReplay(score), score)"
               >
                 <div class="absolute inset-0 opacity-20">
                   <BeatmapCover
-                    :id="(score as any).beatmapset?.id || (score as any).beatmap?.beatmapset_id || (score as any).beatmapset_id || (score as any).beatmapsetId || 0"
+                    :id="scoreCover(score)"
                     :alt="scoreTitle(score)"
                   />
                 </div>
@@ -1194,8 +1105,8 @@ const onGraphLeave = () => {
                       {{ scoreVersion(score) }}
                     </p>
                     <p class="text-[11px] text-zinc-500">{{ score.created_at ? new Date(score.created_at).toLocaleString() : '' }}</p>
-                    <div v-if="score.deep_stats?.hit_errors?.length" class="mt-2">
-                      <HitErrorBar :hit-errors="score.deep_stats.hit_errors" />
+                    <div v-if="scoreTiming(score)?.errors.length" class="mt-2" title="Estimated from replay inputs">
+                      <HitErrorBar :hit-errors="scoreTiming(score)?.errors" />
                     </div>
                   </div>
                   <div class="flex items-center gap-4">
@@ -1205,15 +1116,13 @@ const onGraphLeave = () => {
                       <div v-if="scoreMods(score).length" class="flex flex-wrap justify-end gap-1">
                         <span v-for="m in scoreMods(score)" :key="m" :class="modBadgeClass(m)">{{ m }}</span>
                       </div>
-                      <span v-if="score.deep_stats?.ur != null" class="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[11px] text-white/90">
-                        ⚡ {{ score.deep_stats.ur.toFixed(1) }} UR
-                      </span>
+                      <span v-if="scoreTiming(score)?.estimatedUr != null" class="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[11px] text-white/90" title="Estimated unstable rate">⚡ {{ scoreTiming(score)?.estimatedUr?.toFixed(1) }} UR</span>
                     </div>
                     <button
-                      v-if="score.deep_stats"
+                      v-if="localDashboard && scoreReplay(score)"
                       class="text-zinc-500 group-hover:text-white transition-colors p-2"
                       aria-label="Open deep stats"
-                      @click.stop="openDetail(score)"
+                      @click.stop="selectReplay(scoreReplay(score), score)"
                     >
                       >
                     </button>
@@ -1222,13 +1131,15 @@ const onGraphLeave = () => {
               </div>
             </div>
           </div>
+          <ReplayHistory v-if="localDashboard" :classic="!deepScores.length" :timing="cardTiming" :revision="replayRevision" @select="selectReplay" />
+          <LocalReplayAnalysis />
         </div>
 
         <div class="silky-in rounded-2xl border border-white/10 bg-zinc-950/80 p-3 backdrop-blur" style="--i: 5">
           <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-300">
             <div class="flex flex-wrap items-center gap-3 min-w-0">
               <div class="inline-flex items-center gap-2 min-w-0">
-                <span class="h-2.5 w-2.5 rounded-full shrink-0 pulse-dot" :class="statusMeta.tone === 'live' ? 'bg-emerald-400' : 'bg-sky-400'" />
+                <span class="h-2.5 w-2.5 rounded-full shrink-0 pulse-dot" :class="statusMeta.tone === 'live' ? 'bg-emerald-400' : statusMeta.tone === 'cached' ? 'bg-sky-400' : 'bg-zinc-500'" />
                 <div class="flex flex-col sm:flex-row sm:items-center sm:gap-1 min-w-0">
                   <span class="font-semibold whitespace-nowrap">{{ statusMeta.label }}</span>
                   <span class="text-[11px] text-zinc-200/80 truncate max-w-[18ch] sm:max-w-[28ch]">{{ statusMeta.detail }}</span>
@@ -1246,14 +1157,14 @@ const onGraphLeave = () => {
             </div>
             <div class="flex items-center gap-3 flex-wrap justify-end text-zinc-400 sm:text-right text-left">
               <span class="text-xs">osu!dash: {{ appVersion }}</span>
-              <span v-if="isDev" class="text-[11px]">Dev Mode: Cache Bypassed</span>
+              <span v-if="isDev && !localDashboard" class="text-[11px]">Dev Mode: Cache Bypassed</span>
             </div>
           </div>
         </div>
 
         <Transition name="silky-fade">
           <div v-if="error" class="silky-in rounded-2xl border border-white/15 bg-zinc-900/80 px-4 py-3 text-sm text-rose-200" style="--i: 5">
-            {{ (error as any)?.message || 'Unable to reach osu! API; showing mock data.' }}
+            Unable to load the profile from the dashboard server.
           </div>
         </Transition>
       </div>
@@ -1261,12 +1172,12 @@ const onGraphLeave = () => {
   </div>
 
   <Transition name="silky-slide">
-    <div v-if="selectedScore" class="fixed inset-0 z-50 flex items-stretch justify-end bg-black/80 backdrop-blur-md grayscale" @click.self="closeDetail">
-      <div class="relative h-full w-full max-w-5xl overflow-y-auto border-l border-white/10 bg-zinc-950/95 px-6 py-8 shadow-2xl">
+    <div v-if="selectedReplay" class="fixed inset-0 z-50 flex items-stretch justify-end bg-black/80 backdrop-blur-md grayscale" role="dialog" aria-modal="true" aria-label="Replay detail" @click.self="closeDetail">
+      <div ref="analysisPanel" tabindex="-1" class="relative h-full w-full max-w-5xl overflow-y-auto border-l border-white/10 bg-zinc-950/95 px-6 py-8 shadow-2xl">
         <div class="mb-6 flex items-start justify-between gap-4">
-          <div class="space-y-2 pr-12">
-            <p class="text-lg font-semibold text-white">{{ selectedScore?.title }}</p>
-            <p class="text-sm text-zinc-400">{{ selectedScore?.difficulty }}</p>
+          <div class="min-w-0 space-y-2 pr-12">
+            <p class="break-words text-lg font-semibold text-white">{{ drawerTitle }}</p>
+            <p class="break-words text-sm text-zinc-400">{{ drawerDifficulty }}</p>
             <div class="flex flex-wrap items-center gap-2">
               <span :class="rankClass(selectedScore?.rank)">{{ selectedScore?.rank || '—' }}</span>
               <span class="text-white font-semibold">{{ selectedScore?.pp != null ? `${Math.round(selectedScore.pp)} pp` : '—' }}</span>
@@ -1275,12 +1186,12 @@ const onGraphLeave = () => {
               </div>
             </div>
             <div class="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs text-white/90">
-              <span>⚡ {{ selectedScore?.deep_stats?.ur?.toFixed(1) ?? '—' }} UR</span>
-              <span v-if="stressFactor != null" class="text-zinc-300">· Stress {{ stressFactor.toFixed(2) }}</span>
+              <span>⚡ {{ drawerUr ?? '—' }} UR</span>
+              <span v-if="drawerUr != null" class="text-zinc-300">· Estimated</span>
             </div>
           </div>
           <button
-            class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-white/10 text-white transition hover:border-white/40"
+            class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/20 bg-white/10 text-white transition hover:border-white/40"
             @click="closeDetail"
             aria-label="Close detail"
           >
@@ -1288,89 +1199,7 @@ const onGraphLeave = () => {
           </button>
         </div>
 
-        <div class="mb-4 flex items-center gap-2 text-sm text-white/80">
-          <button
-            v-for="tab in ['timing', 'stamina', 'choke']"
-            :key="tab"
-            class="rounded-full border px-3 py-1 transition"
-            :class="detailTab === tab ? 'border-white/40 bg-white/10 text-white' : 'border-white/10 bg-transparent text-zinc-400 hover:text-white'"
-            @click="detailTab = tab as any"
-          >
-            {{ tab === 'timing' ? 'Timing' : tab === 'stamina' ? 'Stamina' : 'Choke Point' }}
-          </button>
-        </div>
-
-        <div v-if="detailTab === 'timing'" class="space-y-3">
-          <ReplayChart :errors="detailHitErrors" :stamina="detailStamina" />
-        </div>
-
-        <div v-else-if="detailTab === 'stamina'" class="space-y-3">
-          <p class="text-xs uppercase tracking-[0.24em] text-zinc-500">BPM Consistency</p>
-          <div class="rounded-2xl border border-white/10 bg-zinc-900/60 p-4">
-            <svg viewBox="0 0 100 40" class="h-40 w-full text-white">
-              <polyline
-                v-if="staminaSeries.length"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                :points="staminaSeries.map((pt, idx) => {
-                  const x = staminaSeries.length === 1 ? 50 : (idx / Math.max(1, staminaSeries.length - 1)) * 100
-                  const bpmValues = staminaSeries.map((p) => p.bpm)
-                  const maxBpm = Math.max(...bpmValues, 1)
-                  const minBpm = Math.min(...bpmValues)
-                  const spread = Math.max(1, maxBpm - minBpm)
-                  const y = 38 - ((pt.bpm - minBpm) / spread) * 36
-                  return `${x.toFixed(2)},${y.toFixed(2)}`
-                }).join(' ')"
-              />
-              <text x="4" y="10" class="fill-zinc-400" font-size="4">{{ Math.round(staminaSeries?.[staminaSeries.length-1]?.bpm || 0) }} BPM now</text>
-            </svg>
-          </div>
-        </div>
-
-        <div v-else class="space-y-3">
-          <p class="text-xs uppercase tracking-[0.24em] text-zinc-500">Choke Point Finder</p>
-          <div class="rounded-2xl border border-white/10 bg-zinc-900/60 p-4">
-            <ChokeGraph
-              :duration="detailDuration"
-              :choke-timestamp="chokeTimestamp"
-              :stress-factor="stressFactor"
-            />
-            <div class="mt-4 space-y-2">
-              <p class="text-[11px] uppercase tracking-[0.18em] text-zinc-500">Choke Heatmap</p>
-              <div class="relative h-8 w-full overflow-hidden rounded-full border border-white/10 bg-zinc-950/80">
-                <div class="absolute inset-0 flex">
-                  <div
-                    v-for="(b, idx) in heatmapBuckets"
-                    :key="idx"
-                    class="flex-1"
-                    :style="{
-                      background: `linear-gradient(0deg, rgba(244,63,94,${(b.variance / maxHeatVariance) * 0.6}) 0%, rgba(244,63,94,${(b.variance / maxHeatVariance) * 0.15}) 100%)`,
-                      opacity: idx === hottestBucketIndex ? 1 : 0.8
-                    }"
-                  />
-                </div>
-                <div
-                  v-if="hottestBucketIndex >= 0"
-                  class="absolute inset-y-0 border-l border-r border-rose-300/70 bg-rose-400/10"
-                  :style="{
-                    left: `${(hottestBucketIndex / Math.max(1, heatmapBuckets.length)) * 100}%`,
-                    width: `${100 / Math.max(1, heatmapBuckets.length)}%`
-                  }"
-                />
-              </div>
-              <div class="flex justify-between text-[10px] text-zinc-500">
-                <span>0s</span>
-                <span>{{ detailDuration.toFixed(1) }}s</span>
-              </div>
-            </div>
-            <p class="mt-3 text-sm text-zinc-300">
-              <span class="font-semibold text-white">The Heartbreak:</span>
-              <span v-if="chokeTimestamp != null"> Around {{ chokeTimestamp.toFixed(1) }}s into the map.</span>
-              <span v-else class="text-emerald-300"> No obvious choke detected.</span>
-            </p>
-          </div>
-        </div>
+        <LocalReplayAnalysis :replay-digest="selectedReplay" drawer @loaded="showDrawerReport" />
       </div>
     </div>
   </Transition>

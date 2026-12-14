@@ -1,34 +1,69 @@
-name: Node.js CI
+name: Rust and dashboard CI
 
-# This defines when the automation runs
 on:
   push:
-    branches: [ "main" ]  # Runs when you push to main
+    branches: [main]
   pull_request:
-    branches: [ "main" ]  # Runs when someone sends a PR
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
+  check:
+    runs-on: ubuntu-22.04
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: npm ci
+      - run: npm run typecheck
+      - run: cargo +stable fmt --manifest-path rust/Cargo.toml --check
+      - run: cargo +stable clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +stable test --manifest-path rust/Cargo.toml --locked
 
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '20' # You can change this to your preferred version
-        cache: 'npm'
-
-    - name: Install dependencies
-      run: npm install
-
-    - name: Build project
-      run: npm run build
-
-    # - name: Run typechecks
-    #   run: npm run typecheck -y
-
-    - name: Verify production run
-      run: npm run test -y
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+            binary: osudash
+          - runner: windows-2022
+            platform: windows-x86_64
+            binary: osudash.exe
+          - runner: macos-15
+            platform: macos-arm64
+            binary: osudash
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            binary: osudash
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm ci
+      - run: npm run generate
+        env:
+          GIT_SHA: ${{ github.sha }}
+      - run: cargo +stable build --manifest-path rust/Cargo.toml --locked --release
+        env:
+          OSUDASH_EMBED_FRONTEND: '1'
+      - run: node scripts/smoke-release.mjs rust/target/release/${{ matrix.binary }}
+      - name: Stage archive
+        shell: bash
+        run: tar -czf osudash-${{ matrix.platform }}.tar.gz -C rust/target/release '${{ matrix.binary }}' -C ../../.. LICENSE README.md -C .output/public/licenses Inter-OFL.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osudash-${{ matrix.platform }}
+          path: osudash-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

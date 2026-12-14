@@ -5,6 +5,7 @@ const props = withDefaults(
   defineProps<{
     errors?: number[] | null
     stamina?: number[] | null
+    estimated?: boolean
   }>(),
   {
     errors: null,
@@ -64,7 +65,7 @@ const bins = computed(() => {
     <div class="mb-2 flex items-center justify-between gap-4">
       <p class="text-xs uppercase tracking-[0.24em] text-zinc-500">Hit Error Distribution</p>
       <p class="text-[11px] text-zinc-500">
-        <span v-if="(errors || []).length">From replay (hit errors)</span>
+        <span v-if="(errors || []).length">{{ estimated ? 'Estimated from replay inputs' : 'From replay (hit errors)' }}</span>
         <span v-else-if="(stamina || []).length">Estimated from click intervals</span>
         <span v-else>—</span>
       </p>

@@ -7,8 +7,8 @@ const failed = ref(false)
 const src = ref('')
 
 watchEffect(() => {
-  src.value = `/api/cover?id=${encodeURIComponent(props.id ?? '')}`
-  failed.value = false
+  failed.value = !/^[1-9][0-9]*$/.test(String(props.id))
+  src.value = failed.value ? '' : `/api/cover?id=${encodeURIComponent(props.id)}`
 })
 
 const onError = () => {

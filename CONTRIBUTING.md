@@ -12,28 +12,22 @@ This project is intentionally **local-first** and **privacy-conscious**.
 
 ## Development setup
 
+Install the current stable Rust toolchain and Node.js 24.
+
 ```bash
-npm install
-npm run dev
+npm ci
+npm run generate
+cargo run --manifest-path rust/Cargo.toml --locked -- serve --frontend-dir .output/public
 ```
+
+Launch [the local dashboard](http://127.0.0.1:3000/) in a browser. Use `npm run generate` again after changing the Vue UI. See the [README](README.md) for embedded builds and platform packages.
 
 ## Project structure
 
-- `app/` – Nuxt app
-- `server/api/` – Nitro API routes
-- `server/plugins/` – Nitro plugins (watchers, etc.)
-- `server/middleware/` – request middleware (logging, auth guards, etc.)
-- `data/` – local JSON stores (gitignored)
-
-## Feature flags / safety
-
-Replay watching/parsing is **disabled by default**.
-
-Enable only when you need it:
-
-```bash
-NUXT_ENABLE_REPLAY_WATCHER=true npm run dev
-```
+- `rust/` serves the dashboard and implements replay indexing, analysis and the optional osu! API adapter.
+- `app/`, `components/`, and `assets/` build the static Nuxt dashboard.
+- `server/` contains the older Nitro routes, watcher and middleware.
+- `data/` and `.data/` hold local inputs and outputs. Keep personal replays and profile caches out of Git.
 
 ## Making changes
 
@@ -51,7 +45,8 @@ git checkout -b feat/<short-name>
 3) Verify before opening a PR
 
 ```bash
-npm run build
+npm run typecheck
+cargo test --manifest-path rust/Cargo.toml --locked
 ```
 
 ## Commit style

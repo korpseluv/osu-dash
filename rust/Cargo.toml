@@ -1,0 +1,43 @@
+[package]
+name = "osudash"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Local-first osu! replay analytics dashboard"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httpdate = "1"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std"] }
+md-5 = "0.10"
+mime_guess = "2"
+notify = "8.2"
+percent-encoding = "2.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rosu-map = "=0.2.1"
+rosu-pp = "=4.0.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

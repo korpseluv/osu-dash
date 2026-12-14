@@ -7,7 +7,7 @@
     "typecheck": "nuxt typecheck",
     "test": "npm run typecheck && npm run build",
     "dev": "nuxt dev",
-    "generate": "nuxt generate",
+    "generate": "node scripts/build-dashboard.mjs",
     "prod": "nuxt build && node .output/server/index.mjs",
     "pm2:start": "pm2 start ecosystem.config.cjs --update-env",
     "pm2:restart": "pm2 restart osu-dash --update-env",
@@ -15,7 +15,7 @@
     "pm2:logs": "pm2 logs osu-dash --lines 200",
     "pm2:delete": "pm2 delete osu-dash",
     "preview": "nuxt preview",
-    "postinstall": "nuxt prepare && node scripts/setup-python-venv.mjs",
+    "postinstall": "nuxt prepare",
     "setup:venv": "node scripts/setup-python-venv.mjs"
   },
   "dependencies": {
@@ -33,12 +33,15 @@
     "vue-router": "^4.6.4"
   },
   "devDependencies": {
+    "@fontsource-variable/inter": "^5.3.1",
     "@tailwindcss/postcss": "^4.1.18",
     "@vite-pwa/nuxt": "^1.1.0",
     "autoprefixer": "^10.4.23",
     "pngjs": "^7.0.0",
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.18",
-    "vite-tsconfig-paths": "^6.0.3"
+    "typescript": "~5.9",
+    "vite-tsconfig-paths": "^6.0.3",
+    "vue-tsc": "^3.4.1"
   }
 }

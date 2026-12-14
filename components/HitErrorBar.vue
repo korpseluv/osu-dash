@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+
 const props = defineProps<{ hitErrors?: number[] | null }>()
-const ticks = (props.hitErrors || []).slice(0, 400) // safety cap
+const ticks = computed(() => (props.hitErrors || []).slice(0, 400))
 </script>
 
 <template>

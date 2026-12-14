@@ -13,14 +13,18 @@ function resolveGitHash() {
 }
 
 const appGitHash = resolveGitHash()
+const localDashboard = process.env.OSUDASH_STATIC_FRONTEND === '1'
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
+  ssr: !localDashboard,
+  // Generate only browser assets. The Rust executable owns the API.
+  serverDir: localDashboard ? '.nuxt/no-server' : 'server',
   // Disable Nuxt devtools to cut down on file watchers and avoid EMFILE on macOS defaults.
   devtools: { enabled: false },
-  css: ['~/assets/css/main.css'],
-  modules: ['@vite-pwa/nuxt'],
+  css: ['@fontsource-variable/inter', '~/assets/css/main.css'],
+  modules: localDashboard ? [] : ['@vite-pwa/nuxt'],
   devServer: {
     host: '0.0.0.0',
     port: 3000
@@ -32,14 +36,18 @@ export default defineNuxtConfig({
     }
   },
   runtimeConfig: {
-    osuClientId: process.env.NUXT_OSU_CLIENT_ID,
-    osuClientSecret: process.env.NUXT_OSU_CLIENT_SECRET,
-    osuTargetUser: process.env.NUXT_OSU_TARGET_USER,
-    osuReplayPath: process.env.OSU_REPLAY_PATH || process.env.NUXT_OSU_REPLAY_PATH,
+    ...(!localDashboard && {
+      osuClientId: process.env.NUXT_OSU_CLIENT_ID,
+      osuClientSecret: process.env.NUXT_OSU_CLIENT_SECRET,
+      osuTargetUser: process.env.NUXT_OSU_TARGET_USER,
+      osuReplayPath: process.env.OSU_REPLAY_PATH || process.env.NUXT_OSU_REPLAY_PATH
+    }),
     public: {
-      osuApiBase: process.env.NUXT_PUBLIC_OSU_API_BASE || 'https://osu.ppy.sh/api/v2',
-      osuTargetUser: process.env.NUXT_PUBLIC_OSU_TARGET_USER,
-      appName: process.env.NUXT_PUBLIC_APP_NAME || 'osu!dash',
+      ...(!localDashboard && {
+        osuApiBase: process.env.NUXT_PUBLIC_OSU_API_BASE || 'https://osu.ppy.sh/api/v2',
+        osuTargetUser: process.env.NUXT_PUBLIC_OSU_TARGET_USER
+      }),
+      localDashboard,
       gitHash: appGitHash
     }
   },
@@ -47,9 +55,9 @@ export default defineNuxtConfig({
     head: {
       title: 'osu!dash',
       meta: [
-        { name: 'description', content: 'Modern PWA dashboard for osu! replays with rich stats and smooth UI.' },
+        { name: 'description', content: 'A local dashboard for osu! replay analysis and score history.' },
         { name: 'theme-color', content: '#000000' },
-        { name: 'viewport', content: 'width=device-width, initial-scale=1, user-scalable=no' }
+        { name: 'viewport', content: 'width=device-width, initial-scale=1' }
       ],
       link: [
         { rel: 'icon', type: 'image/x-icon', href: '/favicon.ico' },
